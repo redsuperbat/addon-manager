@@ -1029,7 +1029,10 @@ fn draw(f: &mut Frame, app: &mut App) {
                     row_of.push(items.len());
                     items.push(hit_line(h, &app.lock));
                 }
+                // Keys move `list` freely (End jumps to usize::MAX), and only `view` is
+                // rendered, so clamp here or the cursor runs past the last hit.
                 let sel = list.selected().map(|i| i.min(hits.len() - 1));
+                list.select(sel);
                 let sel_row = sel.map(|i| row_of[i]);
                 let mut view = ListState::default().with_offset(list.offset()).with_selected(sel_row);
                 // Keep a section's heading on screen when its first result is selected.
