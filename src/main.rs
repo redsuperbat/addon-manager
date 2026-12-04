@@ -794,7 +794,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 }
                 (KeyCode::Char('j'), false) => list.select_next(),
                 (KeyCode::Char('k'), false) => list.select_previous(),
-                (KeyCode::Enter, false) => {
+                (KeyCode::Enter | KeyCode::Char('i'), false) => {
                     let Some(h) = list.selected().and_then(|i| hits.get(i)).cloned() else { continue };
                     app.mode = Mode::Browse;
                     app.status = format!("Downloading {} from {}…", h.name, h.source.label());
@@ -1081,7 +1081,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             if *typing {
                 "type a name · enter search · ↓ results · esc close".into()
             } else {
-                "↑↓ pick · enter install · o open page · ctrl+d/u scroll · / new search · esc close".into()
+                "↑↓ pick · enter/i install · o open page · ctrl+d/u scroll · / new search · esc close".into()
             }
         }
     };
