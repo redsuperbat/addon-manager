@@ -7,7 +7,10 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -85,6 +88,9 @@ enum Mode {
     Search { query: String, hits: Vec<Hit>, list: ListState, typing: bool },
 }
 
+/// What an install produced: the folders it created and their lock entry.
+type Installed = io::Result<(Vec<String>, Package)>;
+
 /// A newer version of a locked package.
 #[derive(Clone)]
 struct Update {
@@ -117,6 +123,8 @@ struct App {
     page: u16,
     /// Updates found by the last check, by package name.
     updates: BTreeMap<String, Update>,
+    /// A search hit being installed in the background, and where its result arrives.
+    installing: Option<(Hit, mpsc::Receiver<Installed>)>,
 }
 
 impl App {
@@ -201,6 +209,14 @@ impl App {
     }
 
     /// Installs a zip and records it in the lock (not saved yet).
+    /// Records an installed package in the lock (not saved yet).
+    fn record(&mut self, names: &[String], pkg: Package) {
+        for n in names {
+            self.changed.remove(n);
+        }
+        self.lock.insert(names[0].clone(), pkg);
+    }
+
     fn install_package(
         &mut self,
         zip: &Path,
@@ -209,25 +225,43 @@ impl App {
         version: Option<String>,
         url: Option<String>,
     ) -> io::Result<Vec<String>> {
-        let names = install(zip, &self.addons_dir)?;
-        let mut folders = BTreeMap::new();
-        for n in &names {
-            folders.insert(n.clone(), lock::hash_dir(&self.addons_dir.join(n))?);
-            self.changed.remove(n);
-        }
-        let version = version.unwrap_or_else(|| field(&read_toc(&self.addons_dir.join(&names[0])), "Version"));
-        self.lock.insert(names[0].clone(), Package { source, id, version, url, folders });
+        let (names, pkg) = install_zip(zip, &self.addons_dir, source, id, version, url)?;
+        self.record(&names, pkg);
         Ok(names)
     }
 
     fn fetch_and_install(&mut self, url: String, source: Source, id: String, version: String) -> io::Result<Vec<String>> {
-        let zip = env::temp_dir().join("addon-manager-download.zip");
-        // CurseForge versions are the file's SHA-1, so the download can be checked against it.
-        let sha1 = (source == Source::CurseForge && registry::is_sha(&version)).then_some(version.as_str());
-        registry::download(&url, &zip, sha1)?;
-        let res = self.install_package(&zip, source, id, Some(version), Some(url));
-        let _ = fs::remove_file(&zip);
-        res
+        let (names, pkg) = fetch(&self.addons_dir, url, source, id, version)?;
+        self.record(&names, pkg);
+        Ok(names)
+    }
+
+    /// Starts installing a search hit on a background thread; `tick` picks up the result.
+    fn install_in_background(&mut self, h: Hit) {
+        if let Some((busy, _)) = &self.installing {
+            self.status = format!("Wait: {} is still installing", busy.name);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (dir, job) = (self.addons_dir.clone(), h.clone());
+        thread::spawn(move || {
+            let res = registry::resolve(&job).and_then(|(url, v)| fetch(&dir, url, job.source, job.id.clone(), v));
+            let _ = tx.send(res);
+        });
+        self.status = format!("Installing {} from {}…", h.name, h.source.label());
+        self.installing = Some((h, rx));
+    }
+
+    fn finish_install(&mut self, h: &Hit, res: Installed) {
+        match res {
+            Ok((names, pkg)) => {
+                self.record(&names, pkg);
+                self.status = format!("Installed {} from {}", names.join(", "), h.source.label());
+                self.save_lock();
+                self.reload(names.into_iter().next());
+            }
+            Err(e) => self.status = format!("Install of {} failed: {e}", h.name),
+        }
     }
 
     /// Records folders that are already installed, with their current files as the baseline.
@@ -261,7 +295,17 @@ impl App {
     /// Collects finished previews, and starts one for the selected search hit once
     /// the cursor has rested a moment. Returns true if the screen needs a redraw.
     fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.installing.is_some(); // keeps the spinner turning
+        let done = self.installing.as_ref().and_then(|(_, rx)| match rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other("the install crashed"))),
+        });
+        if let Some(res) = done {
+            if let Some((h, _)) = self.installing.take() {
+                self.finish_install(&h, res);
+            }
+        }
         while let Ok((key, text)) = self.preview_rx.try_recv() {
             self.previews.insert(key, text);
             changed = true;
@@ -403,6 +447,7 @@ fn open(root: &Path) -> io::Result<App> {
         mode: Mode::Browse,
         status: String::new(),
         updates: BTreeMap::new(),
+        installing: None,
     };
     app.reload(None);
     Ok(app)
@@ -496,6 +541,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         };
         match &mut app.mode {
             Mode::Browse => match k.code {
+                KeyCode::Char('q') | KeyCode::Esc if app.filter.is_empty() && app.installing.is_some() => {
+                    app.status = "Wait for the install to finish (ctrl+c quits anyway)".into();
+                }
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc if !app.filter.is_empty() => {
                     app.filter.clear();
@@ -795,19 +843,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 (KeyCode::Char('j'), false) => list.select_next(),
                 (KeyCode::Char('k'), false) => list.select_previous(),
                 (KeyCode::Enter | KeyCode::Char('i'), false) => {
-                    let Some(h) = list.selected().and_then(|i| hits.get(i)).cloned() else { continue };
-                    app.mode = Mode::Browse;
-                    app.status = format!("Downloading {} from {}…", h.name, h.source.label());
-                    terminal.draw(|f| draw(f, app))?;
-                    let res = registry::resolve(&h).and_then(|(url, v)| app.fetch_and_install(url, h.source, h.id.clone(), v));
-                    match res {
-                        Ok(names) => {
-                            app.status = format!("Installed {} from {}", names.join(", "), h.source.label());
-                            app.save_lock();
-                            app.filter.clear();
-                            app.reload(names.into_iter().next());
-                        }
-                        Err(e) => app.status = format!("Install of {} failed: {e}", h.name),
+                    if let Some(h) = list.selected().and_then(|i| hits.get(i)).cloned() {
+                        app.install_in_background(h);
                     }
                 }
                 (_, false) => nav(list),
@@ -864,7 +901,19 @@ fn render_scrolled(f: &mut Frame, lines: Vec<Line<'static>>, area: Rect, key: &s
     f.render_widget(p.scroll((scroll.1, 0)), area);
 }
 
-fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
+/// A braille spinner frame that turns ten times a second.
+fn spinner() -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    FRAMES[(ms / 100 % 10) as usize]
+}
+
+/// CurseForge addons whose author turned off downloads outside the CurseForge app.
+fn app_only(h: &Hit) -> bool {
+    h.source == Source::CurseForge && h.url.is_none()
+}
+
+fn hit_line(h: &Hit, lock: &Lock, busy: bool) -> Line<'static> {
     let pop = match h.source {
         Source::GitHub => format!("★{}", short(h.popularity)),
         _ => format!("↓{}", short(h.popularity)),
@@ -872,11 +921,14 @@ fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
     let name = if h.source == Source::GitHub { h.id.clone() } else { format!("{} by {}", h.name, h.author) };
     let installed = lock.packages.values().find(|p| p.source == h.source && p.id == h.id);
     let installed = installed.map_or(String::new(), |p| format!("[installed {}] ", shown(&p.version)));
-    Line::from(vec![
-        name.bold(),
-        format!("  {pop} {}  ", shown(&h.version)).dim(),
-        installed.green(),
-    ])
+    let mut spans = vec![name.bold(), format!("  {pop} {}  ", shown(&h.version)).dim(), installed.green()];
+    if busy {
+        spans.insert(0, format!("{} ", spinner()).yellow());
+        spans.push("installing…".yellow());
+    } else if app_only(h) {
+        spans.insert(0, "✗ ".red()); // up front, so a long name can't push it off screen
+    }
+    Line::from(spans)
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -1040,7 +1092,8 @@ fn draw(f: &mut Frame, app: &mut App) {
                         items.push(Line::from(format!("── {} · {n} results · most {by} first", h.source.label())).cyan().bold());
                     }
                     row_of.push(items.len());
-                    items.push(hit_line(h, &app.lock));
+                    let busy = app.installing.as_ref().is_some_and(|(b, _)| hit_key(b) == hit_key(h));
+                    items.push(hit_line(h, &app.lock, busy));
                 }
                 // Keys move `list` freely (End jumps to usize::MAX), and only `view` is
                 // rendered, so clamp here or the cursor runs past the last hit.
@@ -1065,6 +1118,9 @@ fn draw(f: &mut Frame, app: &mut App) {
                     lines.push(row("Source", &format!("{} {}", h.source.label(), h.id)));
                     lines.push(row("Author", &h.author));
                     lines.push(row(if h.source == Source::GitHub { "Updated" } else { "Version" }, shown(&h.version)));
+                    if app_only(h) {
+                        lines.extend([Line::default(), Line::from("✗ The author only allows downloads in the CurseForge app.").red()]);
+                    }
                     if !h.desc.is_empty() {
                         lines.extend([Line::default(), Line::from(h.desc.clone()).italic()]);
                     }
@@ -1089,6 +1145,36 @@ fn draw(f: &mut Frame, app: &mut App) {
     let confirm = matches!(app.mode, Mode::ConfirmDelete | Mode::ConfirmSync(_) | Mode::ConfirmUpdate(_));
     let style = if confirm { Style::new().yellow().bold() } else { Style::new() };
     f.render_widget(Paragraph::new(line).style(style), bottom);
+}
+
+/// Unzips `zip` into AddOns and builds its lock entry, without touching the lock.
+fn install_zip(
+    zip: &Path,
+    addons_dir: &Path,
+    source: Source,
+    id: String,
+    version: Option<String>,
+    url: Option<String>,
+) -> Installed {
+    let names = install(zip, addons_dir)?;
+    let mut folders = BTreeMap::new();
+    for n in &names {
+        folders.insert(n.clone(), lock::hash_dir(&addons_dir.join(n))?);
+    }
+    let version = version.unwrap_or_else(|| field(&read_toc(&addons_dir.join(&names[0])), "Version"));
+    Ok((names, Package { source, id, version, url, folders }))
+}
+
+/// Downloads a registry file and installs it. Safe to run on a background thread.
+fn fetch(addons_dir: &Path, url: String, source: Source, id: String, version: String) -> Installed {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let zip = env::temp_dir().join(format!("addon-manager-{}-{n}.zip", std::process::id()));
+    // CurseForge versions are the file's SHA-1, so the download can be checked against it.
+    let sha1 = (source == Source::CurseForge && registry::is_sha(&version)).then_some(version.as_str());
+    let res = registry::download(&url, &zip, sha1).and_then(|()| install_zip(&zip, addons_dir, source, id, Some(version.clone()), Some(url)));
+    let _ = fs::remove_file(&zip);
+    res
 }
 
 /// Opens a URL in the browser, or a folder in the file manager.
@@ -1316,7 +1402,8 @@ fn find_addons(dir: &Path, depth: u8) -> Vec<PathBuf> {
 /// Unzips into a temp folder inside AddOns (same volume, so rename works),
 /// then moves every addon folder into place. Old versions go to Trash.
 fn install(zip: &Path, addons_dir: &Path) -> io::Result<Vec<String>> {
-    let tmp = addons_dir.join(".addon-manager-tmp");
+    // Named after the zip, so installs running at the same time don't share it.
+    let tmp = addons_dir.join(format!(".addon-manager-tmp-{}", zip.file_stem().unwrap_or_default().to_string_lossy()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir(&tmp)?;
     let res = (|| {
@@ -1417,7 +1504,8 @@ mod tests {
 
         let z = mkzip("empty", &["readme.txt"]);
         assert!(install(&z, &addons).is_err());
-        assert!(!addons.join(".addon-manager-tmp").exists());
+        let leftovers = fs::read_dir(&addons).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".addon-manager-tmp"));
+        assert_eq!(leftovers.count(), 0, "temp folders are cleaned up");
 
         fs::create_dir(addons.join("Qux-main")).unwrap();
         fs::write(addons.join("Qux-main/Qux_Forever.toc"), "").unwrap();

@@ -62,6 +62,8 @@ pub struct Hit {
 }
 
 const PER_SOURCE: usize = 15;
+/// CurseForge's game version type for the Forever client (game version 1.60.x).
+const CF_FOREVER: u64 = 88568;
 const WOWI_LIST: &str = "https://api.mmoui.com/v3/game/WOW/filelist.json";
 const GH_JSON: &str = "Accept: application/vnd.github+json";
 
@@ -124,7 +126,7 @@ pub fn resolve(h: &Hit) -> io::Result<(String, String)> {
             let h = if h.url.is_some() { h.clone() } else { curseforge_mod(&h.id)? };
             match h.url {
                 Some(u) => (u, h.version),
-                None => return Err(io::Error::other("the author only allows downloads in the CurseForge app")),
+                None => return Err(io::Error::other(format!("{}'s author only allows downloads in the CurseForge app", h.name))),
             }
         }
         Source::Zip | Source::Local => return Err(io::Error::other("not from a registry")),
@@ -337,7 +339,15 @@ fn curseforge_hits(v: &Value) -> Vec<Hit> {
 
 fn curseforge_hit(m: &Value) -> Hit {
     let files = m["latestFiles"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let file = files.iter().find(|f| f["id"] == m["mainFileId"]).or(files.first());
+    // Prefer the newest build for the Forever client (releases before betas), else the main file.
+    // ponytail: assumes CurseForge lists that build in latestFiles; fetch it by ID if one is ever missing.
+    let indexes = m["latestFilesIndexes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let forever = indexes
+        .iter()
+        .filter(|i| i["gameVersionTypeId"] == CF_FOREVER)
+        .min_by_key(|i| i["releaseType"].as_u64().unwrap_or(u64::MAX))
+        .and_then(|i| files.iter().find(|f| f["id"] == i["fileId"]));
+    let file = forever.or_else(|| files.iter().find(|f| f["id"] == m["mainFileId"])).or(files.first());
     // hashes: [{"value": "...", "algo": 1}], where algo 1 is SHA-1 and 2 is MD5.
     let sha1 = file.and_then(|f| f["hashes"].as_array()?.iter().find(|h| h["algo"] == 1).map(|h| s(&h["value"])));
     Hit {
@@ -429,7 +439,15 @@ mod tests {
                 {"id": 7, "displayName": "v12", "downloadUrl": "https://x/v12.zip",
                  "hashes": [{"value": "d41d8cd98f00b204e9800998ecf8427e", "algo": 2},
                             {"value": "A94A8FE5CCB19BA61C4C0873D391E987982FBBD3", "algo": 1}]}]},
-            {"id": 5, "name": "NoDist", "mainFileId": 1, "latestFiles": [{"id": 1, "displayName": "v1", "downloadUrl": null}]}
+            {"id": 5, "name": "NoDist", "mainFileId": 1, "latestFiles": [{"id": 1, "displayName": "v1", "downloadUrl": null}]},
+            {"id": 6, "name": "HasForever", "mainFileId": 1, "latestFiles": [
+                {"id": 1, "displayName": "Mists", "downloadUrl": "https://x/mists.zip"},
+                {"id": 2, "displayName": "Forever beta", "downloadUrl": "https://x/beta.zip"},
+                {"id": 3, "displayName": "Forever", "downloadUrl": "https://x/forever.zip"}],
+             "latestFilesIndexes": [
+                {"fileId": 1, "gameVersionTypeId": 79434, "releaseType": 1},
+                {"fileId": 2, "gameVersionTypeId": 88568, "releaseType": 2},
+                {"fileId": 3, "gameVersionTypeId": 88568, "releaseType": 1}]}
         ]});
         let hits = curseforge_hits(&cf);
         let sha1 = "A94A8FE5CCB19BA61C4C0873D391E987982FBBD3";
@@ -437,6 +455,7 @@ mod tests {
         assert_eq!(hits[1].version, "v1", "no hash: falls back to the display name");
         assert_eq!(hits[0].url.as_deref(), Some("https://x/v12.zip"));
         assert_eq!(hits[1].url, None);
+        assert_eq!(hits[2].url.as_deref(), Some("https://x/forever.zip"), "the Forever release wins over main and beta");
         assert!(resolve(&hits[1]).is_err());
         assert_eq!(resolve(&hits[0]).unwrap(), ("https://x/v12.zip".into(), sha1.into()));
     }
