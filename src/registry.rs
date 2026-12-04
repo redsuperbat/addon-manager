@@ -104,7 +104,7 @@ pub fn resolve(h: &Hit) -> io::Result<(String, String)> {
             (asset.unwrap_or_else(|| format!("https://github.com/{}/archive/{sha}.zip", h.id)), sha)
         }
         Source::WoWInterface => {
-            let v = get_json(&format!("https://api.mmoui.com/v3/game/WOW/filedetails/{}.json", h.id), &[], "", None)?;
+            let v = wowi_details(&h.id)?;
             (s(&v[0]["UIDownload"]), s(&v[0]["UIVersion"]))
         }
         Source::CurseForge => match &h.url {
@@ -125,6 +125,78 @@ pub fn is_sha(v: &str) -> bool {
 }
 
 /// Downloads `url` to `dest`. With `sha1`, fails unless the file has exactly that hash.
+/// The addon's README (GitHub) or description (WoWInterface, CurseForge), as plain text.
+pub fn readme(h: &Hit) -> io::Result<String> {
+    match h.source {
+        Source::GitHub => {
+            // raw.githubusercontent.com doesn't count against the API rate limit.
+            let raw = curl(&format!("https://raw.githubusercontent.com/{}/HEAD/README.md", h.id), &[], "", None, None)
+                .or_else(|_| {
+                    let api = format!("https://api.github.com/repos/{}/readme", h.id);
+                    curl(&api, &[], "Accept: application/vnd.github.raw", github_token(), None)
+                })?;
+            Ok(plain(&String::from_utf8_lossy(&raw), false))
+        }
+        Source::WoWInterface => Ok(plain(&s(&wowi_details(&h.id)?[0]["UIDescription"]), true)),
+        Source::CurseForge => {
+            let url = format!("https://api.curseforge.com/v1/mods/{}/description", h.id);
+            let v = get_json(&url, &[], "Accept: application/json", Some(curseforge_key()?))?;
+            Ok(plain(&s(&v["data"]), false))
+        }
+        Source::Zip | Source::Local => Err(io::Error::other("not from a registry")),
+    }
+}
+
+/// Markdown, HTML or BBCode as readable text: tags and image lines go, entities are decoded.
+pub fn plain(text: &str, bbcode: bool) -> String {
+    let mut t = text.replace('\r', "");
+    for (from, to) in [("<br", "\n<br"), ("</p>", "\n\n"), ("<li>", "• "), ("</li>", "\n"), ("</h", "\n</h"), ("</div>", "\n")] {
+        t = t.replace(from, to);
+    }
+    t = strip_tags(&t, '<', '>');
+    if bbcode {
+        t = strip_tags(&t.replace("[*]", "• "), '[', ']');
+    }
+    for (from, to) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {
+        t = t.replace(from, to);
+    }
+    let mut out = String::new();
+    let mut blanks = 0;
+    for line in t.lines().map(str::trim_end) {
+        let start = line.trim_start();
+        let lower = start.to_lowercase();
+        let image_link = lower.starts_with("http") && [".png", ".jpg", ".jpeg", ".gif"].iter().any(|e| lower.ends_with(e));
+        if start.starts_with("![") || start.starts_with("[![") || image_link {
+            continue; // images and badges
+        }
+        blanks = if start.is_empty() { blanks + 1 } else { 0 };
+        if blanks < 2 {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Removes tags like <b>, </p> or [url=x]: `open`, then a letter, / or !, up to `close`.
+fn strip_tags(text: &str, open: char, close: char) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(open) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        let is_tag = tail.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+        match tail.find(close) {
+            Some(j) if is_tag => rest = &tail[j + 1..],
+            _ => {
+                out.push(open);
+                rest = tail;
+            }
+        }
+    }
+    out + rest
+}
+
 pub fn download(url: &str, dest: &Path, sha1: Option<&str>) -> io::Result<()> {
     curl(url, &[], "", None, Some(dest))?;
     if let Some(want) = sha1 {
@@ -151,9 +223,19 @@ fn search_wowi(q: &str) -> io::Result<Vec<Hit>> {
     Ok(wowi_hits(&get_json(WOWI_LIST, &[], "", None)?, q))
 }
 
-fn search_curseforge(q: &str) -> io::Result<Vec<Hit>> {
+fn wowi_details(id: &str) -> io::Result<Value> {
+    get_json(&format!("https://api.mmoui.com/v3/game/WOW/filedetails/{id}.json"), &[], "", None)
+}
+
+/// The CurseForge API key header, sent through stdin by `curl`.
+fn curseforge_key() -> io::Result<String> {
     let key = env::var("CURSEFORGE_API_KEY")
         .map_err(|_| io::Error::other("skipped, set CURSEFORGE_API_KEY (free at console.curseforge.com)"))?;
+    Ok(format!("x-api-key: {key}"))
+}
+
+fn search_curseforge(q: &str) -> io::Result<Vec<Hit>> {
+    let key = curseforge_key()?;
     let params = [
         ("gameId", "1".to_string()),
         ("searchFilter", q.to_string()),
@@ -161,7 +243,7 @@ fn search_curseforge(q: &str) -> io::Result<Vec<Hit>> {
         ("sortField", "2".to_string()), // popularity
         ("sortOrder", "desc".to_string()),
     ];
-    let v = get_json("https://api.curseforge.com/v1/mods/search", &params, "Accept: application/json", Some(format!("x-api-key: {key}")))?;
+    let v = get_json("https://api.curseforge.com/v1/mods/search", &params, "Accept: application/json", Some(key))?;
     Ok(curseforge_hits(&v))
 }
 
@@ -315,6 +397,16 @@ mod tests {
         assert_eq!(hits[1].url, None);
         assert!(resolve(&hits[1]).is_err());
         assert_eq!(resolve(&hits[0]).unwrap(), ("https://x/v12.zip".into(), sha1.into()));
+    }
+
+    #[test]
+    fn plain_text() {
+        let md = "![logo](x.png)\r\n[![badge](b)](c)\n# Title <img src=\"a\">\n\n\n\nUse a < b &amp; [link](u).\n";
+        assert_eq!(plain(md, false), "# Title\n\nUse a < b & [link](u).");
+        let html = "<h2>Hi</h2><p>One<br/>two</p><ul><li>a</li><li>b</li></ul>";
+        assert_eq!(plain(html, false), "Hi\nOne\ntwo\n\n• a\n• b");
+        let bb = "[SIZE=\"3\"][b]News[/b]:[/SIZE]\r\n[list][*]Fixed [url=http://x]this[/url][/list] [1]\n[IMG]http://x/a.PNG[/IMG]";
+        assert_eq!(plain(bb, true), "News:\n• Fixed this [1]");
     }
 
     #[test]

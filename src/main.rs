@@ -2,11 +2,13 @@ mod lock;
 mod registry;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use lock::{Lock, Package};
@@ -15,7 +17,7 @@ use ratatui::{
     layout::{Constraint, Layout, Margin, Rect},
     style::{Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListState, Padding, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
 use registry::{Hit, Source};
@@ -36,6 +38,7 @@ f          fix a wrong folder name
 t / T      track this / all untracked addons in the lock file
 v          verify files against the lock file
 S          sync: restore missing or changed addons from the lock file
+J / K      scroll the README preview
 o          open folder in Finder
 b          back up the AddOns folder
 r          reload
@@ -56,6 +59,7 @@ struct Addon {
     rename_to: Option<String>,
     /// False for folders that are in the lock file but not in AddOns.
     on_disk: bool,
+    readme: String,
 }
 
 enum Mode {
@@ -81,6 +85,13 @@ struct App {
     list: ListState,
     mode: Mode,
     status: String,
+    /// Search previews by `hit_key`; "Loading…" while a fetch runs.
+    previews: HashMap<String, String>,
+    preview_tx: mpsc::Sender<(String, String)>,
+    preview_rx: mpsc::Receiver<(String, String)>,
+    last_key: Instant,
+    /// Preview scroll offset, and the item it belongs to (it resets when the item changes).
+    scroll: (String, u16),
 }
 
 impl App {
@@ -222,6 +233,29 @@ impl App {
         Ok(())
     }
 
+    /// Collects finished previews, and starts one for the selected search hit once
+    /// the cursor has rested a moment. Returns true if the screen needs a redraw.
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((key, text)) = self.preview_rx.try_recv() {
+            self.previews.insert(key, text);
+            changed = true;
+        }
+        let Mode::Search { hits, list, typing: false, .. } = &self.mode else { return changed };
+        let Some(h) = list.selected().and_then(|i| hits.get(i)) else { return changed };
+        let key = hit_key(h);
+        if self.previews.contains_key(&key) || self.last_key.elapsed() < Duration::from_millis(300) {
+            return changed;
+        }
+        self.previews.insert(key.clone(), "Loading…".into());
+        let (tx, h) = (self.preview_tx.clone(), h.clone());
+        thread::spawn(move || {
+            let text = registry::readme(&h).unwrap_or_else(|e| format!("No preview: {e}"));
+            let _ = tx.send((key, text));
+        });
+        true
+    }
+
     /// Packages with a folder that is missing or changed (as of the last verify).
     fn out_of_sync(&self) -> Vec<String> {
         let off = |f: &String| !self.addons_dir.join(f).is_dir() || self.changed.contains_key(f);
@@ -243,7 +277,13 @@ fn main() -> io::Result<()> {
         eprintln!("Fix the file or move it away. It was not changed.");
         std::process::exit(1);
     });
+    let (preview_tx, preview_rx) = mpsc::channel();
     let mut app = App {
+        previews: HashMap::new(),
+        preview_tx,
+        preview_rx,
+        last_key: Instant::now(),
+        scroll: (String::new(), 0),
         addons_dir,
         lock_path,
         lock,
@@ -264,10 +304,16 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         terminal.draw(|f| draw(f, app))?;
+        while !event::poll(Duration::from_millis(100))? {
+            if app.tick() {
+                terminal.draw(|f| draw(f, app))?;
+            }
+        }
         let Event::Key(k) = event::read()? else { continue };
         if k.kind != KeyEventKind::Press {
             continue;
         }
+        app.last_key = Instant::now();
         // Shared list movement for every list.
         let nav = |st: &mut ListState| match k.code {
             KeyCode::Down => st.select_next(),
@@ -292,6 +338,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 KeyCode::Char('G') => app.list.select_last(),
                 KeyCode::Char('/') => app.mode = Mode::Filter,
                 KeyCode::Char('?') => app.mode = Mode::Help,
+                KeyCode::Char('J') => app.scroll.1 = app.scroll.1.saturating_add(5),
+                KeyCode::Char('K') => app.scroll.1 = app.scroll.1.saturating_sub(5),
                 KeyCode::Char('s') => {
                     app.mode = Mode::Search { query: String::new(), hits: vec![], list: ListState::default(), typing: true }
                 }
@@ -493,6 +541,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 (KeyCode::Char(c), true) => query.push(c),
                 (KeyCode::Down, true) if !hits.is_empty() => *typing = false,
                 (KeyCode::Char('/' | 's'), false) => *typing = true,
+                (KeyCode::Char('J'), false) => app.scroll.1 = app.scroll.1.saturating_add(5),
+                (KeyCode::Char('K'), false) => app.scroll.1 = app.scroll.1.saturating_sub(5),
                 (KeyCode::Char('j'), false) => list.select_next(),
                 (KeyCode::Char('k'), false) => list.select_previous(),
                 (KeyCode::Enter, false) => {
@@ -536,6 +586,31 @@ fn short(n: u64) -> String {
     }
 }
 
+/// README text as lines, with Markdown headings shown bold.
+fn readme_lines(text: &str) -> Vec<Line<'static>> {
+    let line = |l: &str| match l.strip_prefix('#') {
+        Some(h) => Line::from(h.trim_start_matches('#').trim().to_string()).bold(),
+        None => Line::from(l.to_string()),
+    };
+    text.lines().map(line).collect()
+}
+
+fn hit_key(h: &Hit) -> String {
+    format!("{}:{}", h.source.label(), h.id)
+}
+
+fn row(k: &str, v: &str) -> Line<'static> {
+    Line::from(format!("{k:<10} {}", if v.is_empty() { "-" } else { v }))
+}
+
+/// Resets the scroll when the previewed item changes, and returns the offset.
+fn scroll_for(scroll: &mut (String, u16), key: &str) -> u16 {
+    if scroll.0 != key {
+        *scroll = (key.to_string(), 0);
+    }
+    scroll.1
+}
+
 fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
     let (tag, pop) = match h.source {
         Source::GitHub => ("GH", format!("★{}", short(h.popularity))),
@@ -550,7 +625,6 @@ fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
         name.bold(),
         format!("  {pop} {}  ", shown(&h.version)).dim(),
         installed.green(),
-        h.desc.clone().into(),
     ])
 }
 
@@ -595,9 +669,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     let list = List::new(items).block(block).highlight_style(Style::new().reversed()).highlight_symbol("> ");
     f.render_stateful_widget(list, left, &mut app.list);
 
+    let key = app.selected().map(|a| a.dir.clone()).unwrap_or_default();
+    let scroll = if matches!(app.mode, Mode::Search { .. }) { 0 } else { scroll_for(&mut app.scroll, &key) };
+    let mut details_title = " Details ".to_string();
     let details: Vec<Line> = match app.selected() {
         Some(a) => {
-            let row = |k: &str, v: &str| Line::from(format!("{k:<10} {}", if v.is_empty() { "-" } else { v }));
             let mut lines = vec![Line::from(a.title.clone().bold()), Line::default()];
             if let Some(p) = &a.problem {
                 lines.extend([Line::from(p.clone()).red(), Line::default()]);
@@ -630,12 +706,17 @@ fn draw(f: &mut Frame, app: &mut App) {
             lines.push(Line::from(req));
             lines.push(row("Needed by", &app.needed_by(&a.dir).join(", ")));
             lines.extend([Line::default(), Line::from(a.notes.clone())]);
+            if !a.readme.is_empty() {
+                details_title = " Details · J/K scroll ".into();
+                lines.extend([Line::default(), Line::from("README").bold().underlined()]);
+                lines.extend(readme_lines(&a.readme));
+            }
             lines
         }
         None => vec![Line::from("No addons match.").dim()],
     };
     f.render_widget(
-        Paragraph::new(details).wrap(Wrap { trim: false }).block(Block::bordered().title(" Details ")),
+        Paragraph::new(details).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(Block::bordered().title(details_title)),
         right,
     );
 
@@ -668,26 +749,45 @@ fn draw(f: &mut Frame, app: &mut App) {
             "↑↓ pick · enter install · esc cancel".into()
         }
         Mode::Search { query, hits, list, typing } => {
-            let area = popup(f.area(), 12, 8);
+            let area = popup(f.area(), 30, 12);
             let block = Block::bordered().title(" Search GitHub · WoWInterface · CurseForge ");
             let inner = block.inner(area);
             f.render_widget(Clear, area);
             f.render_widget(block, area);
-            let [input, results] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(inner);
+            let [input, body] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(inner);
             let cursor = if *typing { "_" } else { "" };
             f.render_widget(Paragraph::new(format!("Search: {query}{cursor}")), input);
             if hits.is_empty() {
-                f.render_widget(Paragraph::new("Type a name and press enter.").dim(), results);
+                f.render_widget(Paragraph::new("Type a name and press enter.").dim(), body);
             } else {
+                let [results, preview] = Layout::horizontal([Constraint::Percentage(45), Constraint::Fill(1)]).areas(body);
                 let items: Vec<Line> = hits.iter().map(|h| hit_line(h, &app.lock)).collect();
                 let highlight = if *typing { Style::new() } else { Style::new().reversed() };
                 let l = List::new(items).highlight_style(highlight).highlight_symbol("> ");
                 f.render_stateful_widget(l, results, list);
+                if let Some(h) = list.selected().and_then(|i| hits.get(i)) {
+                    let key = hit_key(h);
+                    let mut lines = vec![Line::from(h.name.clone().bold()), Line::default()];
+                    lines.push(row("Source", &format!("{} {}", h.source.label(), h.id)));
+                    lines.push(row("Author", &h.author));
+                    lines.push(row(if h.source == Source::GitHub { "Updated" } else { "Version" }, shown(&h.version)));
+                    if !h.desc.is_empty() {
+                        lines.extend([Line::default(), Line::from(h.desc.clone()).italic()]);
+                    }
+                    let readme = app.previews.get(&key).map_or("", String::as_str);
+                    if !readme.is_empty() {
+                        lines.push(Line::default());
+                        lines.extend(readme_lines(readme));
+                    }
+                    let scroll = scroll_for(&mut app.scroll, &key);
+                    let block = Block::new().borders(Borders::LEFT).padding(Padding::horizontal(1));
+                    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), preview);
+                }
             }
             if *typing {
                 "type a name · enter search · ↓ results · esc close".into()
             } else {
-                "↑↓ pick · enter install · / new search · esc close".into()
+                "↑↓ pick · J/K scroll · enter install · / new search · esc close".into()
             }
         }
     };
@@ -793,6 +893,16 @@ fn strip_codes(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// The README in an addon folder as plain text, or "" if it has none.
+fn read_readme(dir: &Path) -> String {
+    let is_readme = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("readme"));
+    let mut files: Vec<PathBuf> =
+        fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_readme(p) && p.is_file()).collect();
+    files.sort(); // README.md before README.txt
+    let text = files.first().and_then(|p| fs::read(p).ok()).unwrap_or_default();
+    registry::plain(&String::from_utf8_lossy(&text), false)
+}
+
 /// The text of the toc the client loads, else of any toc, else "".
 fn read_toc(path: &Path) -> String {
     let stems = toc_stems(path);
@@ -835,6 +945,7 @@ fn load(addons_dir: &Path) -> Vec<Addon> {
                 problem,
                 rename_to: (loads.is_none() && name != dir).then_some(name),
                 on_disk: true,
+                readme: read_readme(&path),
                 dir,
             })
         })
