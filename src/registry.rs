@@ -116,10 +116,14 @@ pub fn resolve(h: &Hit) -> io::Result<(String, String)> {
             let v = wowi_details(&h.id)?;
             (s(&v[0]["UIDownload"]), s(&v[0]["UIVersion"]))
         }
-        Source::CurseForge => match &h.url {
-            Some(u) => (u.clone(), h.version.clone()),
-            None => return Err(io::Error::other("the author only allows downloads in the CurseForge app")),
-        },
+        Source::CurseForge => {
+            // Search hits carry their newest file; locked packages look theirs up.
+            let h = if h.url.is_some() { h.clone() } else { curseforge_mod(&h.id)? };
+            match h.url {
+                Some(u) => (u, h.version),
+                None => return Err(io::Error::other("the author only allows downloads in the CurseForge app")),
+            }
+        }
         Source::Zip | Source::Local => return Err(io::Error::other("not from a registry")),
     };
     if url.is_empty() {
@@ -309,25 +313,30 @@ fn wowi_hits(v: &Value, q: &str) -> Vec<Hit> {
     hits
 }
 
+fn curseforge_mod(id: &str) -> io::Result<Hit> {
+    let url = format!("https://api.curseforge.com/v1/mods/{id}");
+    Ok(curseforge_hit(&get_json(&url, &[], "Accept: application/json", Some(curseforge_key()?))?["data"]))
+}
+
 fn curseforge_hits(v: &Value) -> Vec<Hit> {
-    let mods = v["data"].as_array().into_iter().flatten();
-    mods.map(|m| {
-        let files = m["latestFiles"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let file = files.iter().find(|f| f["id"] == m["mainFileId"]).or(files.first());
-        // hashes: [{"value": "...", "algo": 1}], where algo 1 is SHA-1 and 2 is MD5.
-        let sha1 = file.and_then(|f| f["hashes"].as_array()?.iter().find(|h| h["algo"] == 1).map(|h| s(&h["value"])));
-        Hit {
-            source: Source::CurseForge,
-            id: s(&m["id"]),
-            name: s(&m["name"]),
-            author: s(&m["authors"][0]["name"]),
-            version: sha1.filter(|h| is_sha(h)).or(file.map(|f| s(&f["displayName"]))).unwrap_or_default(),
-            desc: s(&m["summary"]),
-            popularity: m["downloadCount"].as_f64().unwrap_or(0.0) as u64,
-            url: file.and_then(|f| f["downloadUrl"].as_str()).map(String::from),
-        }
-    })
-    .collect()
+    v["data"].as_array().into_iter().flatten().map(curseforge_hit).collect()
+}
+
+fn curseforge_hit(m: &Value) -> Hit {
+    let files = m["latestFiles"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let file = files.iter().find(|f| f["id"] == m["mainFileId"]).or(files.first());
+    // hashes: [{"value": "...", "algo": 1}], where algo 1 is SHA-1 and 2 is MD5.
+    let sha1 = file.and_then(|f| f["hashes"].as_array()?.iter().find(|h| h["algo"] == 1).map(|h| s(&h["value"])));
+    Hit {
+        source: Source::CurseForge,
+        id: s(&m["id"]),
+        name: s(&m["name"]),
+        author: s(&m["authors"][0]["name"]),
+        version: sha1.filter(|h| is_sha(h)).or(file.map(|f| s(&f["displayName"]))).unwrap_or_default(),
+        desc: s(&m["summary"]),
+        popularity: m["downloadCount"].as_f64().unwrap_or(0.0) as u64,
+        url: file.and_then(|f| f["downloadUrl"].as_str()).map(String::from),
+    }
 }
 
 /// A JSON string or number as text, else "".
@@ -364,8 +373,9 @@ fn curl(url: &str, params: &[(&str, String)], header: &str, secret: Option<Strin
     if secret.is_some() {
         cmd.args(["-H", "@-"]);
     }
-    if let Some(p) = out {
-        cmd.arg("-o").arg(p);
+    match out {
+        Some(p) => _ = cmd.arg("-o").arg(p),
+        None => _ = cmd.args(["--max-time", "30"]), // API calls; downloads may take longer
     }
     let mut child = cmd.arg(url).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     child.stdin.take().expect("piped").write_all(secret.unwrap_or_default().as_bytes())?;

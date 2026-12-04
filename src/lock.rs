@@ -48,6 +48,11 @@ impl Lock {
         fs::rename(tmp, path)
     }
 
+    /// Name of the package that installed `folder`.
+    pub fn package_of(&self, folder: &str) -> Option<&String> {
+        self.packages.iter().find(|(_, p)| p.folders.contains_key(folder)).map(|(n, _)| n)
+    }
+
     pub fn owner(&self, folder: &str) -> Option<&Package> {
         self.packages.values().find(|p| p.folders.contains_key(folder))
     }
