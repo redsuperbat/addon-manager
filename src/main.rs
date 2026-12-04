@@ -1,4 +1,5 @@
 mod lock;
+mod markdown;
 mod registry;
 
 use std::{
@@ -13,14 +14,14 @@ use std::{
 
 use lock::{Lock, Package};
 use ratatui::{
-    crossterm::event::{self, Event, KeyCode, KeyEventKind},
+    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Margin, Rect},
     style::{Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListState, Padding, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
-use registry::{Hit, Source};
+use registry::{Doc, Hit, Source};
 
 const DEFAULT_DIR: &str = "/Applications/World of Warcraft/_forever_";
 
@@ -38,7 +39,7 @@ f          fix a wrong folder name
 t / T      track this / all untracked addons in the lock file
 v          verify files against the lock file
 S          sync: restore missing or changed addons from the lock file
-J / K      scroll the README preview
+ctrl+d/u   scroll the README preview
 o          open folder in Finder
 b          back up the AddOns folder
 r          reload
@@ -59,7 +60,7 @@ struct Addon {
     rename_to: Option<String>,
     /// False for folders that are in the lock file but not in AddOns.
     on_disk: bool,
-    readme: String,
+    readme: Doc,
 }
 
 enum Mode {
@@ -86,12 +87,14 @@ struct App {
     mode: Mode,
     status: String,
     /// Search previews by `hit_key`; "Loading…" while a fetch runs.
-    previews: HashMap<String, String>,
-    preview_tx: mpsc::Sender<(String, String)>,
-    preview_rx: mpsc::Receiver<(String, String)>,
+    previews: HashMap<String, Doc>,
+    preview_tx: mpsc::Sender<(String, Doc)>,
+    preview_rx: mpsc::Receiver<(String, Doc)>,
     last_key: Instant,
     /// Preview scroll offset, and the item it belongs to (it resets when the item changes).
     scroll: (String, u16),
+    /// Height of the visible preview, for half-page scrolling.
+    page: u16,
 }
 
 impl App {
@@ -247,10 +250,10 @@ impl App {
         if self.previews.contains_key(&key) || self.last_key.elapsed() < Duration::from_millis(300) {
             return changed;
         }
-        self.previews.insert(key.clone(), "Loading…".into());
+        self.previews.insert(key.clone(), Doc::Plain("Loading…".into()));
         let (tx, h) = (self.preview_tx.clone(), h.clone());
         thread::spawn(move || {
-            let text = registry::readme(&h).unwrap_or_else(|e| format!("No preview: {e}"));
+            let text = registry::readme(&h).unwrap_or_else(|e| Doc::Plain(format!("No preview: {e}")));
             let _ = tx.send((key, text));
         });
         true
@@ -284,6 +287,7 @@ fn main() -> io::Result<()> {
         preview_rx,
         last_key: Instant::now(),
         scroll: (String::new(), 0),
+        page: 0,
         addons_dir,
         lock_path,
         lock,
@@ -314,6 +318,16 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             continue;
         }
         app.last_key = Instant::now();
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            let half = (app.page / 2).max(1);
+            match k.code {
+                KeyCode::Char('c') => return Ok(()),
+                KeyCode::Char('d') => app.scroll.1 = app.scroll.1.saturating_add(half),
+                KeyCode::Char('u') => app.scroll.1 = app.scroll.1.saturating_sub(half),
+                _ => {}
+            }
+            continue; // never type ctrl+keys into a text field
+        }
         // Shared list movement for every list.
         let nav = |st: &mut ListState| match k.code {
             KeyCode::Down => st.select_next(),
@@ -338,8 +352,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 KeyCode::Char('G') => app.list.select_last(),
                 KeyCode::Char('/') => app.mode = Mode::Filter,
                 KeyCode::Char('?') => app.mode = Mode::Help,
-                KeyCode::Char('J') => app.scroll.1 = app.scroll.1.saturating_add(5),
-                KeyCode::Char('K') => app.scroll.1 = app.scroll.1.saturating_sub(5),
                 KeyCode::Char('s') => {
                     app.mode = Mode::Search { query: String::new(), hits: vec![], list: ListState::default(), typing: true }
                 }
@@ -541,8 +553,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 (KeyCode::Char(c), true) => query.push(c),
                 (KeyCode::Down, true) if !hits.is_empty() => *typing = false,
                 (KeyCode::Char('/' | 's'), false) => *typing = true,
-                (KeyCode::Char('J'), false) => app.scroll.1 = app.scroll.1.saturating_add(5),
-                (KeyCode::Char('K'), false) => app.scroll.1 = app.scroll.1.saturating_sub(5),
                 (KeyCode::Char('j'), false) => list.select_next(),
                 (KeyCode::Char('k'), false) => list.select_previous(),
                 (KeyCode::Enter, false) => {
@@ -586,13 +596,12 @@ fn short(n: u64) -> String {
     }
 }
 
-/// README text as lines, with Markdown headings shown bold.
-fn readme_lines(text: &str) -> Vec<Line<'static>> {
-    let line = |l: &str| match l.strip_prefix('#') {
-        Some(h) => Line::from(h.trim_start_matches('#').trim().to_string()).bold(),
-        None => Line::from(l.to_string()),
-    };
-    text.lines().map(line).collect()
+fn doc_lines(doc: &Doc) -> Vec<Line<'static>> {
+    match doc {
+        Doc::None => vec![],
+        Doc::Markdown(md) => markdown::render(md),
+        Doc::Plain(text) => text.lines().map(|l| Line::from(l.to_string())).collect(),
+    }
 }
 
 fn hit_key(h: &Hit) -> String {
@@ -603,12 +612,17 @@ fn row(k: &str, v: &str) -> Line<'static> {
     Line::from(format!("{k:<10} {}", if v.is_empty() { "-" } else { v }))
 }
 
-/// Resets the scroll when the previewed item changes, and returns the offset.
-fn scroll_for(scroll: &mut (String, u16), key: &str) -> u16 {
+/// Draws scrollable text. The offset resets when `key` (the item shown) changes and
+/// stops at the end of the text; `page` remembers the height for ctrl+d/u.
+fn render_scrolled(f: &mut Frame, lines: Vec<Line<'static>>, area: Rect, key: &str, scroll: &mut (String, u16), page: &mut u16) {
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
     if scroll.0 != key {
         *scroll = (key.to_string(), 0);
     }
-    scroll.1
+    let max = p.line_count(area.width).saturating_sub(area.height.into());
+    scroll.1 = scroll.1.min(max.try_into().unwrap_or(u16::MAX));
+    *page = area.height;
+    f.render_widget(p.scroll((scroll.1, 0)), area);
 }
 
 fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
@@ -670,7 +684,6 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_stateful_widget(list, left, &mut app.list);
 
     let key = app.selected().map(|a| a.dir.clone()).unwrap_or_default();
-    let scroll = if matches!(app.mode, Mode::Search { .. }) { 0 } else { scroll_for(&mut app.scroll, &key) };
     let mut details_title = " Details ".to_string();
     let details: Vec<Line> = match app.selected() {
         Some(a) => {
@@ -706,19 +719,24 @@ fn draw(f: &mut Frame, app: &mut App) {
             lines.push(Line::from(req));
             lines.push(row("Needed by", &app.needed_by(&a.dir).join(", ")));
             lines.extend([Line::default(), Line::from(a.notes.clone())]);
-            if !a.readme.is_empty() {
-                details_title = " Details · J/K scroll ".into();
-                lines.extend([Line::default(), Line::from("README").bold().underlined()]);
-                lines.extend(readme_lines(&a.readme));
+            if a.readme != Doc::None {
+                details_title = " Details · ctrl+d/u scroll ".into();
+                lines.extend([Line::default(), Line::from("── README ──").dim(), Line::default()]);
+                lines.extend(doc_lines(&a.readme));
             }
             lines
         }
         None => vec![Line::from("No addons match.").dim()],
     };
-    f.render_widget(
-        Paragraph::new(details).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(Block::bordered().title(details_title)),
-        right,
-    );
+    let block = Block::bordered().title(details_title);
+    let inner = block.inner(right);
+    f.render_widget(block, right);
+    // Under the search popup, the details keep their own scroll out of the way.
+    if matches!(app.mode, Mode::Search { .. }) {
+        render_scrolled(f, details, inner, &key, &mut (key.clone(), 0), &mut 0);
+    } else {
+        render_scrolled(f, details, inner, &key, &mut app.scroll, &mut app.page);
+    }
 
     let help = match &mut app.mode {
         Mode::Browse => "s search · i install zip · d delete · / filter · ? all keys · q quit".into(),
@@ -774,20 +792,20 @@ fn draw(f: &mut Frame, app: &mut App) {
                     if !h.desc.is_empty() {
                         lines.extend([Line::default(), Line::from(h.desc.clone()).italic()]);
                     }
-                    let readme = app.previews.get(&key).map_or("", String::as_str);
-                    if !readme.is_empty() {
+                    if let Some(doc) = app.previews.get(&key) {
                         lines.push(Line::default());
-                        lines.extend(readme_lines(readme));
+                        lines.extend(doc_lines(doc));
                     }
-                    let scroll = scroll_for(&mut app.scroll, &key);
                     let block = Block::new().borders(Borders::LEFT).padding(Padding::horizontal(1));
-                    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), preview);
+                    let inner = block.inner(preview);
+                    f.render_widget(block, preview);
+                    render_scrolled(f, lines, inner, &key, &mut app.scroll, &mut app.page);
                 }
             }
             if *typing {
                 "type a name · enter search · ↓ results · esc close".into()
             } else {
-                "↑↓ pick · J/K scroll · enter install · / new search · esc close".into()
+                "↑↓ pick · ctrl+d/u scroll · enter install · / new search · esc close".into()
             }
         }
     };
@@ -893,14 +911,20 @@ fn strip_codes(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// The README in an addon folder as plain text, or "" if it has none.
-fn read_readme(dir: &Path) -> String {
+/// The README in an addon folder. README.md is Markdown; others are shown as plain text.
+fn read_readme(dir: &Path) -> Doc {
     let is_readme = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("readme"));
     let mut files: Vec<PathBuf> =
         fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_readme(p) && p.is_file()).collect();
     files.sort(); // README.md before README.txt
-    let text = files.first().and_then(|p| fs::read(p).ok()).unwrap_or_default();
-    registry::plain(&String::from_utf8_lossy(&text), false)
+    let Some(path) = files.first() else { return Doc::None };
+    let text = String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned();
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+    match () {
+        _ if text.trim().is_empty() => Doc::None,
+        _ if ext == "md" || ext == "markdown" => Doc::Markdown(text),
+        _ => Doc::Plain(registry::plain(&text, false)),
+    }
 }
 
 /// The text of the toc the client loads, else of any toc, else "".

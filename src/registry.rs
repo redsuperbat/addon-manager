@@ -36,6 +36,15 @@ impl Source {
     }
 }
 
+/// README or description text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Doc {
+    #[default]
+    None,
+    Markdown(String),
+    Plain(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub source: Source,
@@ -125,8 +134,8 @@ pub fn is_sha(v: &str) -> bool {
 }
 
 /// Downloads `url` to `dest`. With `sha1`, fails unless the file has exactly that hash.
-/// The addon's README (GitHub) or description (WoWInterface, CurseForge), as plain text.
-pub fn readme(h: &Hit) -> io::Result<String> {
+/// The addon's README (GitHub) or description (WoWInterface, CurseForge).
+pub fn readme(h: &Hit) -> io::Result<Doc> {
     match h.source {
         Source::GitHub => {
             // raw.githubusercontent.com doesn't count against the API rate limit.
@@ -135,13 +144,13 @@ pub fn readme(h: &Hit) -> io::Result<String> {
                     let api = format!("https://api.github.com/repos/{}/readme", h.id);
                     curl(&api, &[], "Accept: application/vnd.github.raw", github_token(), None)
                 })?;
-            Ok(plain(&String::from_utf8_lossy(&raw), false))
+            Ok(Doc::Markdown(String::from_utf8_lossy(&raw).into_owned()))
         }
-        Source::WoWInterface => Ok(plain(&s(&wowi_details(&h.id)?[0]["UIDescription"]), true)),
+        Source::WoWInterface => Ok(Doc::Plain(plain(&s(&wowi_details(&h.id)?[0]["UIDescription"]), true))),
         Source::CurseForge => {
             let url = format!("https://api.curseforge.com/v1/mods/{}/description", h.id);
             let v = get_json(&url, &[], "Accept: application/json", Some(curseforge_key()?))?;
-            Ok(plain(&s(&v["data"]), false))
+            Ok(Doc::Plain(plain(&s(&v["data"]), false)))
         }
         Source::Zip | Source::Local => Err(io::Error::other("not from a registry")),
     }
@@ -179,7 +188,7 @@ pub fn plain(text: &str, bbcode: bool) -> String {
 }
 
 /// Removes tags like <b>, </p> or [url=x]: `open`, then a letter, / or !, up to `close`.
-fn strip_tags(text: &str, open: char, close: char) -> String {
+pub fn strip_tags(text: &str, open: char, close: char) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(i) = rest.find(open) {
