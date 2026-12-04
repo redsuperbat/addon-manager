@@ -82,6 +82,9 @@ pub fn search(q: &str) -> (Vec<Hit>, Vec<String>) {
                 Err(e) => errs.push(format!("{}: {e}", src.label())),
             }
         }
+        // Grouped by registry, most stars (GitHub) or downloads (others) first.
+        // Stars and downloads aren't comparable, so the groups aren't mixed.
+        hits.sort_by_key(|h| (jobs.iter().position(|j| j.0 == h.source), std::cmp::Reverse(h.popularity)));
         (hits, errs)
     })
 }

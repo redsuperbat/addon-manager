@@ -852,16 +852,14 @@ fn render_scrolled(f: &mut Frame, lines: Vec<Line<'static>>, area: Rect, key: &s
 }
 
 fn hit_line(h: &Hit, lock: &Lock) -> Line<'static> {
-    let (tag, pop) = match h.source {
-        Source::GitHub => ("GH", format!("★{}", short(h.popularity))),
-        Source::WoWInterface => ("WoWI", format!("↓{}", short(h.popularity))),
-        _ => ("CF", format!("↓{}", short(h.popularity))),
+    let pop = match h.source {
+        Source::GitHub => format!("★{}", short(h.popularity)),
+        _ => format!("↓{}", short(h.popularity)),
     };
     let name = if h.source == Source::GitHub { h.id.clone() } else { format!("{} by {}", h.name, h.author) };
     let installed = lock.packages.values().find(|p| p.source == h.source && p.id == h.id);
     let installed = installed.map_or(String::new(), |p| format!("[installed {}] ", shown(&p.version)));
     Line::from(vec![
-        format!("{tag:<5}").dim(),
         name.bold(),
         format!("  {pop} {}  ", shown(&h.version)).dim(),
         installed.green(),
@@ -1016,10 +1014,35 @@ fn draw(f: &mut Frame, app: &mut App) {
                 f.render_widget(Paragraph::new("Type a name and press enter.").dim(), body);
             } else {
                 let [results, preview] = Layout::horizontal([Constraint::Percentage(45), Constraint::Fill(1)]).areas(body);
-                let items: Vec<Line> = hits.iter().map(|h| hit_line(h, &app.lock)).collect();
+                // One section per registry, with a heading row. `list` selects among hits;
+                // `view` is the same selection in rows, headings included.
+                let (mut items, mut row_of) = (vec![], vec![]);
+                for (i, h) in hits.iter().enumerate() {
+                    if i == 0 || hits[i - 1].source != h.source {
+                        if i > 0 {
+                            items.push(Line::default());
+                        }
+                        let n = hits.iter().filter(|x| x.source == h.source).count();
+                        let by = if h.source == Source::GitHub { "stars" } else { "downloads" };
+                        items.push(Line::from(format!("── {} · {n} results · most {by} first", h.source.label())).cyan().bold());
+                    }
+                    row_of.push(items.len());
+                    items.push(hit_line(h, &app.lock));
+                }
+                let sel = list.selected().map(|i| i.min(hits.len() - 1));
+                let sel_row = sel.map(|i| row_of[i]);
+                let mut view = ListState::default().with_offset(list.offset()).with_selected(sel_row);
+                // Keep a section's heading on screen when its first result is selected.
+                if let (Some(i), Some(r)) = (sel, sel_row) {
+                    let first = i == 0 || hits[i - 1].source != hits[i].source;
+                    if first && view.offset() >= r {
+                        *view.offset_mut() = r - 1;
+                    }
+                }
                 let highlight = if *typing { Style::new() } else { Style::new().reversed() };
                 let l = List::new(items).highlight_style(highlight).highlight_symbol("> ");
-                f.render_stateful_widget(l, results, list);
+                f.render_stateful_widget(l, results, &mut view);
+                *list.offset_mut() = view.offset();
                 if let Some(h) = list.selected().and_then(|i| hits.get(i)) {
                     let key = hit_key(h);
                     let mut lines = vec![Line::from(h.name.clone().bold()), Line::default()];
