@@ -213,6 +213,16 @@ pub fn strip_tags(text: &str, open: char, close: char) -> String {
     out + rest
 }
 
+/// The addon's web page, built from its ID. (CurseForge redirects /projects/<id> to the page.)
+pub fn page_url(source: Source, id: &str) -> Option<String> {
+    match source {
+        Source::GitHub => Some(format!("https://github.com/{id}")),
+        Source::WoWInterface => Some(format!("https://www.wowinterface.com/downloads/info{id}.html")),
+        Source::CurseForge => Some(format!("https://www.curseforge.com/projects/{id}")),
+        Source::Zip | Source::Local => None,
+    }
+}
+
 pub fn download(url: &str, dest: &Path, sha1: Option<&str>) -> io::Result<()> {
     curl(url, &[], "", None, Some(dest))?;
     if let Some(want) = sha1 {

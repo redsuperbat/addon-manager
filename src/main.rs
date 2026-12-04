@@ -50,7 +50,7 @@ t / T      track this / all untracked addons in the lock file
 v          verify files against the lock file
 S          sync: restore missing or changed addons from the lock file
 ctrl+d/u   scroll the README preview
-o          open folder in Finder
+o / O      open the addon's web page (or its folder) / its folder
 b          back up the AddOns folder
 r          reload
 q          quit";
@@ -512,9 +512,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     app.mode = Mode::Search { query: String::new(), hits: vec![], list: ListState::default(), typing: true }
                 }
                 KeyCode::Char('d') if app.selected().is_some() => app.mode = Mode::ConfirmDelete,
-                KeyCode::Char('o') => {
-                    let p = app.selected().map_or(app.addons_dir.clone(), |a| app.addons_dir.join(&a.dir));
-                    if let Err(e) = sh(Command::new("open").arg(&p)) {
+                KeyCode::Char(c @ ('o' | 'O')) => {
+                    let folder = app.selected().map_or(app.addons_dir.clone(), |a| app.addons_dir.join(&a.dir));
+                    let page = app.selected().and_then(|a| app.lock.owner(&a.dir)).and_then(|p| registry::page_url(p.source, &p.id));
+                    let target = match page {
+                        Some(url) if c == 'o' => url.into(),
+                        _ => folder.into_os_string(),
+                    };
+                    if let Err(e) = open_external(&target) {
                         app.status = format!("Open failed: {e}");
                     }
                 }
@@ -779,6 +784,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 (KeyCode::Char(c), true) => query.push(c),
                 (KeyCode::Down, true) if !hits.is_empty() => *typing = false,
                 (KeyCode::Char('/' | 's'), false) => *typing = true,
+                (KeyCode::Char('o'), false) => {
+                    let page = list.selected().and_then(|i| hits.get(i)).and_then(|h| registry::page_url(h.source, &h.id));
+                    if let Some(url) = page {
+                        if let Err(e) = open_external(url.as_ref()) {
+                            app.status = format!("Open failed: {e}");
+                        }
+                    }
+                }
                 (KeyCode::Char('j'), false) => list.select_next(),
                 (KeyCode::Char('k'), false) => list.select_previous(),
                 (KeyCode::Enter, false) => {
@@ -1068,7 +1081,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             if *typing {
                 "type a name · enter search · ↓ results · esc close".into()
             } else {
-                "↑↓ pick · ctrl+d/u scroll · enter install · / new search · esc close".into()
+                "↑↓ pick · enter install · o open page · ctrl+d/u scroll · / new search · esc close".into()
             }
         }
     };
@@ -1076,6 +1089,12 @@ fn draw(f: &mut Frame, app: &mut App) {
     let confirm = matches!(app.mode, Mode::ConfirmDelete | Mode::ConfirmSync(_) | Mode::ConfirmUpdate(_));
     let style = if confirm { Style::new().yellow().bold() } else { Style::new() };
     f.render_widget(Paragraph::new(line).style(style), bottom);
+}
+
+/// Opens a URL in the browser, or a folder in the file manager.
+fn open_external(target: &std::ffi::OsStr) -> io::Result<()> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    sh(Command::new(opener).arg(target)).map(drop)
 }
 
 fn home() -> PathBuf {
