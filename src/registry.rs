@@ -236,10 +236,17 @@ fn wowi_details(id: &str) -> io::Result<Value> {
     get_json(&format!("https://api.mmoui.com/v3/game/WOW/filedetails/{id}.json"), &[], "", None)
 }
 
-/// The CurseForge API key header, sent through stdin by `curl`.
+const CURSEFORGE_KEY_FILE: &str = ".secrets/curseforge-api-key";
+
+/// The CurseForge API key header (sent through stdin by `curl`).
+/// From CURSEFORGE_API_KEY, else ~/.secrets/curseforge-api-key.
 fn curseforge_key() -> io::Result<String> {
     let key = env::var("CURSEFORGE_API_KEY")
-        .map_err(|_| io::Error::other("skipped, set CURSEFORGE_API_KEY (free at console.curseforge.com)"))?;
+        .ok()
+        .or_else(|| fs::read_to_string(crate::home().join(CURSEFORGE_KEY_FILE)).ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| io::Error::other(format!("skipped, no API key in ~/{CURSEFORGE_KEY_FILE} (free at console.curseforge.com)")))?;
     Ok(format!("x-api-key: {key}"))
 }
 
@@ -252,7 +259,10 @@ fn search_curseforge(q: &str) -> io::Result<Vec<Hit>> {
         ("sortField", "2".to_string()), // popularity
         ("sortOrder", "desc".to_string()),
     ];
-    let v = get_json("https://api.curseforge.com/v1/mods/search", &params, "Accept: application/json", Some(key))?;
+    let v = get_json("https://api.curseforge.com/v1/mods/search", &params, "Accept: application/json", Some(key)).map_err(|e| {
+        let hint = if e.to_string().contains("403") { " (API key rejected: use the key from console.curseforge.com)" } else { "" };
+        io::Error::other(format!("{e}{hint}"))
+    })?;
     Ok(curseforge_hits(&v))
 }
 
