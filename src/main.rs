@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -46,7 +46,7 @@ const KEYS: &str = "\
 /          filter list     esc       clear filter / quit
 s          search GitHub, WoWInterface and CurseForge
 i          install a zip from ~/Downloads
-u / U      update this addon / check all addons for updates
+u / U      update this addon / all addons
 d          delete (moves to Trash)
 f          fix a wrong folder name
 t / T      track this / all untracked addons in the lock file
@@ -83,7 +83,6 @@ enum Mode {
     ConfirmDelete,
     /// Packages to reinstall from the lock file.
     ConfirmSync(Vec<String>),
-    ConfirmUpdate(Vec<Update>),
     PickZip(Vec<PathBuf>, ListState),
     Search { query: String, hits: Vec<Hit>, list: ListState, typing: bool },
 }
@@ -91,13 +90,21 @@ enum Mode {
 /// What an install produced: the folders it created and their lock entry.
 type Installed = io::Result<(Vec<String>, Package)>;
 
-/// A newer version of a locked package.
-#[derive(Clone)]
-struct Update {
-    name: String,
-    from: String,
-    to: String,
-    url: String,
+/// What a package in a background update is doing.
+enum Step {
+    /// Checking, downloading, unpacking, ...
+    Now(&'static str),
+    /// Finished: Ok(None) if it was up to date, else its old version and what was installed.
+    Done(io::Result<Option<(String, Vec<String>, Package)>>),
+}
+
+/// A background update of one or all packages.
+struct Updating {
+    rx: mpsc::Receiver<(String, Step)>,
+    /// Package -> what it is doing now.
+    steps: BTreeMap<String, &'static str>,
+    done: Vec<String>,
+    errs: Vec<String>,
 }
 
 struct App {
@@ -121,8 +128,7 @@ struct App {
     scroll: (String, u16),
     /// Height of the visible preview, for half-page scrolling.
     page: u16,
-    /// Updates found by the last check, by package name.
-    updates: BTreeMap<String, Update>,
+    updating: Option<Updating>,
     /// A search hit being installed in the background, and where its result arrives.
     installing: Option<(Hit, mpsc::Receiver<Installed>)>,
 }
@@ -225,13 +231,13 @@ impl App {
         version: Option<String>,
         url: Option<String>,
     ) -> io::Result<Vec<String>> {
-        let (names, pkg) = install_zip(zip, &self.addons_dir, source, id, version, url)?;
+        let (names, pkg) = install_zip(zip, &self.addons_dir, source, id, version, url, &|_| {})?;
         self.record(&names, pkg);
         Ok(names)
     }
 
     fn fetch_and_install(&mut self, url: String, source: Source, id: String, version: String) -> io::Result<Vec<String>> {
-        let (names, pkg) = fetch(&self.addons_dir, url, source, id, version)?;
+        let (names, pkg) = fetch(&self.addons_dir, url, source, id, version, &|_| {})?;
         self.record(&names, pkg);
         Ok(names)
     }
@@ -245,7 +251,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let (dir, job) = (self.addons_dir.clone(), h.clone());
         thread::spawn(move || {
-            let res = registry::resolve(&job).and_then(|(url, v)| fetch(&dir, url, job.source, job.id.clone(), v));
+            let res = registry::resolve(&job).and_then(|(url, v)| fetch(&dir, url, job.source, job.id.clone(), v, &|_| {}));
             let _ = tx.send(res);
         });
         self.status = format!("Installing {} from {}…", h.name, h.source.label());
@@ -295,7 +301,8 @@ impl App {
     /// Collects finished previews, and starts one for the selected search hit once
     /// the cursor has rested a moment. Returns true if the screen needs a redraw.
     fn tick(&mut self) -> bool {
-        let mut changed = self.installing.is_some(); // keeps the spinner turning
+        let mut changed = self.installing.is_some() || self.updating.is_some(); // keeps the spinner turning
+        self.collect_updates();
         let done = self.installing.as_ref().and_then(|(_, rx)| match rx.try_recv() {
             Ok(res) => Some(res),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -343,34 +350,93 @@ impl App {
         Ok(self.lock.owner(&names[0]).map(|n| &n.folders) != Some(&p.folders))
     }
 
-    /// Asks the registries for each package's newest version (or just `only`).
-    /// Returns the packages whose version changed, and one line per failed check.
-    fn check_updates(&self, only: Option<&str>) -> (Vec<Update>, Vec<String>) {
-        let pkgs = self.lock.packages.iter().filter(|(n, p)| p.url.is_some() && only.is_none_or(|o| o == n.as_str()));
-        thread::scope(|s| {
-            let jobs: Vec<_> = pkgs.map(|(n, p)| (n, p, s.spawn(move || registry::resolve(&hit_for(n, p))))).collect();
-            let (mut found, mut errs) = (vec![], vec![]);
-            for (n, p, job) in jobs {
-                match job.join().unwrap_or_else(|_| Err(io::Error::other("crashed"))) {
-                    Ok((url, to)) if to != p.version => found.push(Update { name: n.clone(), from: p.version.clone(), to, url }),
-                    Ok(_) => {}
-                    Err(e) => errs.push(format!("{n}: {e}")),
+    /// Starts updating every registry package (or just `only`) in the background.
+    fn start_update(&mut self, only: Option<&str>) {
+        if self.updating.is_some() {
+            self.status = "Wait: an update is already running".into();
+            return;
+        }
+        let pkgs: Vec<(String, Package)> = self
+            .lock
+            .packages
+            .iter()
+            .filter(|(n, p)| p.url.is_some() && only.is_none_or(|o| o == n.as_str()))
+            .map(|(n, p)| (n.clone(), p.clone()))
+            .collect();
+        if pkgs.is_empty() {
+            self.status = "Nothing to update: no addons from a registry".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let dir = self.addons_dir.clone();
+        thread::spawn(move || update_packages(pkgs, &dir, &tx));
+        self.status = "Updating…".into();
+        self.updating = Some(Updating { rx, steps: BTreeMap::new(), done: vec![], errs: vec![] });
+    }
+
+    /// Applies progress from the background update, and sums it up when it ends.
+    fn collect_updates(&mut self) {
+        let Some(mut u) = self.updating.take() else { return };
+        loop {
+            match u.rx.try_recv() {
+                Ok((n, Step::Now(step))) => _ = u.steps.insert(n, step),
+                Ok((n, Step::Done(res))) => {
+                    u.steps.remove(&n);
+                    match res {
+                        Ok(None) => {}
+                        Ok(Some((from, names, pkg))) => {
+                            u.done.push(format!("{n} {} → {}", shown(&from), shown(&pkg.version)));
+                            self.record(&names, pkg);
+                            self.save_lock();
+                            self.reload(None);
+                        }
+                        Err(e) => u.errs.push(format!("{n}: {e}")),
+                    }
                 }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.updating = Some(u);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
             }
-            (found, errs)
-        })
+        }
+        self.status = match (u.done.is_empty(), u.errs.is_empty()) {
+            (true, true) => "No updates found".into(),
+            (true, false) => format!("Update failed: {}", u.errs.join(" · ")),
+            (false, _) => format!("Updated {}", u.done.join(", ")),
+        };
+        if !u.done.is_empty() && !u.errs.is_empty() {
+            self.status += &format!(" · failed: {}", u.errs.join(" · "));
+        }
+        self.save_lock();
     }
 
-    fn apply_update(&mut self, u: &Update) -> io::Result<Vec<String>> {
-        let p = self.lock.packages.get(&u.name).cloned().ok_or_else(|| io::Error::other("not in the lock file"))?;
-        let names = self.fetch_and_install(u.url.clone(), p.source, p.id, u.to.clone())?;
-        self.updates.remove(&u.name);
-        Ok(names)
+    /// What the addon's package is doing in a running update, if anything.
+    fn update_step(&self, a: &Addon) -> Option<&'static str> {
+        let u = self.updating.as_ref()?;
+        u.steps.get(self.lock.package_of(&a.dir)?).copied()
     }
+}
 
-    fn has_update(&self, a: &Addon) -> bool {
-        self.lock.package_of(&a.dir).is_some_and(|n| self.updates.contains_key(n))
-    }
+/// Checks each package for a newer version and installs it, all packages at once.
+/// Blocks until every package is done; reports progress on `tx`.
+fn update_packages(pkgs: Vec<(String, Package)>, addons_dir: &Path, tx: &mpsc::Sender<(String, Step)>) {
+    thread::scope(|s| {
+        for (name, p) in &pkgs {
+            s.spawn(move || {
+                let say = |step: Step| _ = tx.send((name.clone(), step));
+                say(Step::Now("checking for updates"));
+                let res = registry::resolve(&hit_for(name, p)).and_then(|(url, to)| {
+                    if to == p.version {
+                        return Ok(None);
+                    }
+                    let (names, pkg) = fetch(addons_dir, url, p.source, p.id.clone(), to, &|s| say(Step::Now(s)))?;
+                    Ok(Some((p.version.clone(), names, pkg)))
+                });
+                say(Step::Done(res));
+            });
+        }
+    });
 }
 
 /// A registry hit for a locked package, so `registry::resolve` can find its newest version.
@@ -446,7 +512,7 @@ fn open(root: &Path) -> io::Result<App> {
         list: ListState::default().with_selected(Some(0)),
         mode: Mode::Browse,
         status: String::new(),
-        updates: BTreeMap::new(),
+        updating: None,
         installing: None,
     };
     app.reload(None);
@@ -484,20 +550,28 @@ fn cli_install(app: &mut App) -> io::Result<()> {
 /// `addon-manager update`: updates every addon from a registry to its newest version.
 fn cli_update(app: &mut App) -> io::Result<()> {
     println!("Checking for updates…");
-    let (updates, errs) = app.check_updates(None);
-    for e in &errs {
-        println!("Couldn't check {e}");
-    }
-    if updates.is_empty() && errs.is_empty() {
-        println!("Everything is up to date.");
-    }
-    let mut failed = !errs.is_empty();
-    for u in &updates {
-        println!("Updating {} {} → {}…", u.name, shown(&u.from), shown(&u.to));
-        if let Err(e) = app.apply_update(u) {
-            println!("  Failed: {e}");
-            failed = true;
+    let pkgs: Vec<(String, Package)> =
+        app.lock.packages.iter().filter(|(_, p)| p.url.is_some()).map(|(n, p)| (n.clone(), p.clone())).collect();
+    let (tx, rx) = mpsc::channel();
+    let dir = app.addons_dir.clone();
+    thread::spawn(move || update_packages(pkgs, &dir, &tx));
+    let (mut updated, mut failed) = (false, false);
+    for (name, step) in rx {
+        match step {
+            Step::Now(_) | Step::Done(Ok(None)) => {}
+            Step::Done(Ok(Some((from, names, pkg)))) => {
+                println!("Updated {name} {} → {}", shown(&from), shown(&pkg.version));
+                app.record(&names, pkg);
+                updated = true;
+            }
+            Step::Done(Err(e)) => {
+                println!("{name} failed: {e}");
+                failed = true;
+            }
         }
+    }
+    if !updated && !failed {
+        println!("Everything is up to date.");
     }
     app.lock.save(&app.lock_path)?;
     if failed {
@@ -541,8 +615,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         };
         match &mut app.mode {
             Mode::Browse => match k.code {
-                KeyCode::Char('q') | KeyCode::Esc if app.filter.is_empty() && app.installing.is_some() => {
-                    app.status = "Wait for the install to finish (ctrl+c quits anyway)".into();
+                KeyCode::Char('q') | KeyCode::Esc if app.filter.is_empty() && (app.installing.is_some() || app.updating.is_some()) => {
+                    app.status = "Wait for installs to finish (ctrl+c quits anyway)".into();
                 }
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc if !app.filter.is_empty() => {
@@ -626,41 +700,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                         app.status = format!("{name} isn't from a registry, so it can't be updated");
                         continue;
                     }
-                    app.status = format!("Checking {name} for updates…");
-                    terminal.draw(|f| draw(f, app))?;
-                    let (found, errs) = app.check_updates(Some(&name));
-                    let Some(u) = found.into_iter().next() else {
-                        app.status = match errs.first() {
-                            Some(e) => format!("Couldn't check {e}"),
-                            None => format!("{name} is up to date"),
-                        };
-                        continue;
-                    };
-                    app.status = format!("Updating {name} {} → {}…", shown(&u.from), shown(&u.to));
-                    terminal.draw(|f| draw(f, app))?;
-                    match app.apply_update(&u) {
-                        Ok(_) => {
-                            app.status = format!("Updated {name} to {}", shown(&u.to));
-                            app.save_lock();
-                        }
-                        Err(e) => app.status = format!("Update failed: {e}"),
-                    }
-                    app.reload(None);
+                    app.start_update(Some(&name));
                 }
-                KeyCode::Char('U') => {
-                    app.status = "Checking all addons for updates…".into();
-                    terminal.draw(|f| draw(f, app))?;
-                    let (found, errs) = app.check_updates(None);
-                    app.updates = found.iter().map(|u| (u.name.clone(), u.clone())).collect();
-                    app.status = match (found.is_empty(), errs.is_empty()) {
-                        (true, true) => "Everything is up to date".into(),
-                        (_, false) => format!("Couldn't check {}", errs.join(" · ")),
-                        (false, true) => String::new(),
-                    };
-                    if !found.is_empty() {
-                        app.mode = Mode::ConfirmUpdate(found);
-                    }
-                }
+                KeyCode::Char('U') => app.start_update(None),
                 KeyCode::Char('S') => {
                     app.status = "Checking files…".into();
                     terminal.draw(|f| draw(f, app))?;
@@ -759,28 +801,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 if !drifted.is_empty() {
                     app.status += &format!(" · differ from the lock file (registry changed them): {}", drifted.join(", "));
                 }
-                if !errs.is_empty() {
-                    app.status += &format!(" · failed: {}", errs.join(" · "));
-                }
-                app.save_lock();
-                app.reload(None);
-            }
-            Mode::ConfirmUpdate(updates) => {
-                let updates = std::mem::take(updates);
-                app.mode = Mode::Browse;
-                if k.code != KeyCode::Char('y') {
-                    continue;
-                }
-                let (mut done, mut errs) = (vec![], vec![]);
-                for u in &updates {
-                    app.status = format!("Updating {} {} → {}…", u.name, shown(&u.from), shown(&u.to));
-                    terminal.draw(|f| draw(f, app))?;
-                    match app.apply_update(u) {
-                        Ok(_) => done.push(u.name.clone()),
-                        Err(e) => errs.push(format!("{}: {e}", u.name)),
-                    }
-                }
-                app.status = format!("Updated {}", if done.is_empty() { "nothing".into() } else { done.join(", ") });
                 if !errs.is_empty() {
                     app.status += &format!(" · failed: {}", errs.join(" · "));
                 }
@@ -941,14 +961,16 @@ fn draw(f: &mut Frame, app: &mut App) {
         .map(|&i| {
             let a = &app.addons[i];
             // Every marker shows; the name takes the color of the most urgent one.
-            let marks = [(app.broken(a), "!"), (app.changed.contains_key(&a.dir), "~"), (app.has_update(a), "↑")];
+            let marks = [(app.broken(a), "!"), (app.changed.contains_key(&a.dir), "~")];
             let mut spans = vec![Span::raw(a.dir.clone())];
             spans.extend(marks.iter().filter(|m| m.0).map(|m| Span::raw(format!(" {}", m.1))));
+            if let Some(step) = app.update_step(a) {
+                spans.push(format!("  {} {step}…", spinner()).yellow());
+            }
             let line = Line::from(spans);
             match marks.iter().position(|m| m.0) {
                 Some(0) => line.red(),
-                Some(1) => line.yellow(),
-                Some(_) => line.green(),
+                Some(_) => line.yellow(),
                 None if app.untracked(a) => line.dim(),
                 None => line,
             }
@@ -982,10 +1004,6 @@ fn draw(f: &mut Frame, app: &mut App) {
             let mut lines = vec![Line::from(a.title.clone().bold()), Line::default()];
             if let Some(p) = &a.problem {
                 lines.extend([Line::from(p.clone()).red(), Line::default()]);
-            }
-            if let Some(u) = app.lock.package_of(&a.dir).and_then(|n| app.updates.get(n)) {
-                let text = format!("Update available: {} → {}. u installs it.", shown(&u.from), shown(&u.to));
-                lines.extend([Line::from(text).green(), Line::default()]);
             }
             if let Some(n) = app.changed.get(&a.dir) {
                 lines.extend([Line::from(format!("{n} files changed since install. S restores them.")).yellow(), Line::default()]);
@@ -1051,10 +1069,6 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::ConfirmSync(names) => {
             format!("Reinstall {} from the lock file? Current files go to Trash. y/n", names.join(", "))
-        }
-        Mode::ConfirmUpdate(updates) => {
-            let list: Vec<String> = updates.iter().map(|u| format!("{} {} → {}", u.name, shown(&u.from), shown(&u.to))).collect();
-            format!("Update {}? Old versions go to Trash. y/n", list.join(", "))
         }
         Mode::PickZip(zips, st) => {
             let area = popup(main, 6, 6);
@@ -1142,7 +1156,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
     };
     let line = if app.status.is_empty() { help } else { format!("{} │ {help}", app.status) };
-    let confirm = matches!(app.mode, Mode::ConfirmDelete | Mode::ConfirmSync(_) | Mode::ConfirmUpdate(_));
+    let confirm = matches!(app.mode, Mode::ConfirmDelete | Mode::ConfirmSync(_));
     let style = if confirm { Style::new().yellow().bold() } else { Style::new() };
     f.render_widget(Paragraph::new(line).style(style), bottom);
 }
@@ -1155,8 +1169,10 @@ fn install_zip(
     id: String,
     version: Option<String>,
     url: Option<String>,
+    step: &dyn Fn(&'static str),
 ) -> Installed {
-    let names = install(zip, addons_dir)?;
+    let names = install(zip, addons_dir, step)?;
+    step("hashing files");
     let mut folders = BTreeMap::new();
     for n in &names {
         folders.insert(n.clone(), lock::hash_dir(&addons_dir.join(n))?);
@@ -1166,13 +1182,21 @@ fn install_zip(
 }
 
 /// Downloads a registry file and installs it. Safe to run on a background thread.
-fn fetch(addons_dir: &Path, url: String, source: Source, id: String, version: String) -> Installed {
+/// `step` hears what it is doing now.
+fn fetch(addons_dir: &Path, url: String, source: Source, id: String, version: String, step: &dyn Fn(&'static str)) -> Installed {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let zip = env::temp_dir().join(format!("addon-manager-{}-{n}.zip", std::process::id()));
     // CurseForge versions are the file's SHA-1, so the download can be checked against it.
     let sha1 = (source == Source::CurseForge && registry::is_sha(&version)).then_some(version.as_str());
-    let res = registry::download(&url, &zip, sha1).and_then(|()| install_zip(&zip, addons_dir, source, id, Some(version.clone()), Some(url)));
+    step("downloading");
+    let res = registry::download(&url, &zip, sha1).and_then(|()| {
+        // One install at a time: two packages may ship the same folder.
+        static INSTALLING: Mutex<()> = Mutex::new(());
+        step("waiting to install");
+        let _turn = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        install_zip(&zip, addons_dir, source, id, Some(version.clone()), Some(url), step)
+    });
     let _ = fs::remove_file(&zip);
     res
 }
@@ -1401,7 +1425,7 @@ fn find_addons(dir: &Path, depth: u8) -> Vec<PathBuf> {
 
 /// Unzips into a temp folder inside AddOns (same volume, so rename works),
 /// then moves every addon folder into place. Old versions go to Trash.
-fn install(zip: &Path, addons_dir: &Path) -> io::Result<Vec<String>> {
+fn install(zip: &Path, addons_dir: &Path, step: &dyn Fn(&'static str)) -> io::Result<Vec<String>> {
     // Named after the zip, so installs running at the same time don't share it.
     let tmp = addons_dir.join(format!(".addon-manager-tmp-{}", zip.file_stem().unwrap_or_default().to_string_lossy()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1409,11 +1433,13 @@ fn install(zip: &Path, addons_dir: &Path) -> io::Result<Vec<String>> {
     let res = (|| {
         // Unzip one level down, so a zip with its .toc at the root still gets a folder.
         let stem = zip.file_stem().unwrap_or_default();
+        step("unpacking");
         sh(Command::new("unzip").arg("-q").arg(zip).arg("-d").arg(tmp.join(stem)))?;
         let found = find_addons(&tmp, 3);
         if found.is_empty() {
             return Err(io::Error::other("no addon folder (.toc) in zip"));
         }
+        step("installing");
         let mut names = vec![];
         for d in found {
             let folder = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1493,17 +1519,17 @@ mod tests {
 
         // GitHub-style: repo-master/ wrapping two addon folders, one misnamed.
         let z = mkzip("repo", &["Repo-main/Foo/Foo.toc", "Repo-main/Foo/Libs/Lib/Lib.toc", "Repo-main/Bar-dev/Bar_Forever.toc"]);
-        assert_eq!(install(&z, &addons).unwrap(), strs(&["Bar", "Foo"]));
+        assert_eq!(install(&z, &addons, &|_| {}).unwrap(), strs(&["Bar", "Foo"]));
         assert!(addons.join("Foo/Libs/Lib/Lib.toc").exists());
         assert!(addons.join("Bar/Bar_Forever.toc").exists());
 
         // .toc at the zip root, zip name doesn't match.
         let z = mkzip("Baz-1.2 (1)", &["Baz.toc", "core.lua"]);
-        assert_eq!(install(&z, &addons).unwrap(), strs(&["Baz"]));
+        assert_eq!(install(&z, &addons, &|_| {}).unwrap(), strs(&["Baz"]));
         assert!(addons.join("Baz/core.lua").exists());
 
         let z = mkzip("empty", &["readme.txt"]);
-        assert!(install(&z, &addons).is_err());
+        assert!(install(&z, &addons, &|_| {}).is_err());
         let leftovers = fs::read_dir(&addons).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".addon-manager-tmp"));
         assert_eq!(leftovers.count(), 0, "temp folders are cleaned up");
 
